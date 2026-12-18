@@ -238,6 +238,21 @@ func DeleteAppliedResources(
 			continue
 		}
 
+		// A resource tracked with an expected owner is deleted only while its UID and owner annotation
+		// still match. Otherwise it is preserved, and only this Work's owner reference is removed; the
+		// patch carries the live UID and resourceVersion, so a concurrent change gets a fresh read.
+		if resource.ExpectedOwner != nil && !expectedOwnerMatches(resource, u) {
+			if err := ApplyOwnerReferences(ctx, dynamicClient, gvr, u, *ownerCopy); err != nil {
+				errs = append(errs, fmt.Errorf(
+					"failed to remove owner from resource %v with key %s/%s: %w",
+					gvr, resource.Namespace, resource.Name, err))
+				continue
+			}
+			logger.Info("Preserved resource no longer owned as expected",
+				"gvr", gvr.String(), "resourceNamespace", resource.Namespace, "resourceName", resource.Name)
+			continue
+		}
+
 		// If there are still any other existing appliedManifestWorks owners, update ownerrefs only.
 		if existOtherAppliedManifestWorkOwners(owner, existingOwner) {
 			err := ApplyOwnerReferences(ctx, dynamicClient, gvr, u, *ownerCopy)
@@ -262,20 +277,25 @@ func DeleteAppliedResources(
 
 		// delete the resource which is not deleted yet
 		uid := types.UID(resource.UID)
+		preconditions := &metav1.Preconditions{UID: &uid}
+		if resource.ExpectedOwner != nil {
+			// bind the delete to the read that checked the owner annotation
+			rv := u.GetResourceVersion()
+			preconditions.ResourceVersion = &rv
+		}
 		err = dynamicClient.
 			Resource(gvr).
 			Namespace(resource.Namespace).
 			Delete(context.TODO(), resource.Name, metav1.DeleteOptions{
-				Preconditions: &metav1.Preconditions{
-					UID: &uid,
-				},
+				Preconditions:     preconditions,
 				PropagationPolicy: &deletePolicy,
 			})
 		if errors.IsNotFound(err) {
 			continue
 		}
-		// forget this item if the UID precondition check fails
-		if errors.IsConflict(err) {
+		// forget this item if the UID precondition check fails. With an expected owner the conflict
+		// may come from the resourceVersion, so read and check the resource again instead.
+		if errors.IsConflict(err) && resource.ExpectedOwner == nil {
 			continue
 		}
 		if err != nil {
@@ -598,4 +618,11 @@ func wildcardMatch(resource, target string) bool {
 	}
 
 	return re.MatchString(resource)
+}
+
+// expectedOwnerMatches reports whether the live object is still the tracked one and still carries
+// the expected owner annotation.
+func expectedOwnerMatches(resource workapiv1.AppliedManifestResourceMeta, live *unstructured.Unstructured) bool {
+	return resource.UID == string(live.GetUID()) &&
+		live.GetAnnotations()[resource.ExpectedOwner.AnnotationKey] == resource.ExpectedOwner.Value
 }

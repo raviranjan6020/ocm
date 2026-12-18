@@ -312,4 +312,88 @@ var _ = Describe("ManifestWork expectedOwner", func() {
 			g.Expect(resources[0].UID).To(Equal(string(live.UID)))
 		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
 	})
+
+	It("reports support and on Work delete removes only resources it still owns", func(ctx SpecContext) {
+		owned, reannotated := workName+"-owned", workName+"-reannotated"
+		for _, name := range []string{owned, reannotated} {
+			DeferCleanup(deleteClusterRole, name)
+		}
+		work := util.NewManifestWork(clusterName, workName, []workapiv1.Manifest{
+			util.ToManifest(clusterRole(owned, owner, "get")),
+			util.ToManifest(clusterRole(reannotated, owner, "get")),
+		})
+		work.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{roleConfig(owned), roleConfig(reannotated)}
+		work, err := works().Create(ctx, work, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			current, err := works().Get(ctx, workName, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			supported := meta.FindStatusCondition(current.Status.Conditions, workapiv1.WorkHostingResourceClaimSupported)
+			g.Expect(supported).NotTo(BeNil())
+			g.Expect(supported.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(supported.Reason).To(Equal(workapiv1.WorkHostingResourceClaimSupportedReason))
+			g.Expect(supported.ObservedGeneration).To(Equal(current.Generation))
+			g.Expect(appliedResources(g, work)).To(HaveLen(2))
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+
+		roles := spokeKubeClient.RbacV1().ClusterRoles()
+		_, err = roles.Patch(ctx, reannotated, types.MergePatchType,
+			[]byte(`{"metadata":{"annotations":{"addon.open-cluster-management.io/hosting-addon":"other/addon"}}}`),
+			metav1.PatchOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(works().Delete(ctx, workName, metav1.DeleteOptions{})).To(Succeed())
+		util.AssertWorkDeleted(clusterName, workName, util.AppliedManifestWorkName(hubHash, work), nil, hubWorkClient, spokeWorkClient, spokeKubeClient,
+			eventuallyTimeout, eventuallyInterval)
+
+		_, err = roles.Get(ctx, owned, metav1.GetOptions{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "owned ClusterRole must be deleted, got %v", err)
+		kept, err := roles.Get(ctx, reannotated, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(kept.Annotations[expectedOwnerKey]).To(Equal("other/addon"))
+		for _, ref := range kept.OwnerReferences {
+			Expect(ref.Kind).NotTo(Equal("AppliedManifestWork"), "the Work owner reference must be removed")
+		}
+	})
+
+	It("reports support for a ReadOnly, SelectivelyOrphan Work without changing the resource", func(ctx SpecContext) {
+		name := workName + "-check"
+		DeferCleanup(deleteClusterRole, name)
+		live, err := spokeKubeClient.RbacV1().ClusterRoles().Create(ctx, clusterRole(name, "other/addon", "get"),
+			metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		identifier := workapiv1.ResourceIdentifier{Group: rbacv1.GroupName, Resource: "clusterroles", Name: name}
+		work := util.NewManifestWork(clusterName, workName, []workapiv1.Manifest{util.ToManifest(clusterRole(name, owner, "get", "list"))})
+		work.Spec.ManifestConfigs = []workapiv1.ManifestConfigOption{{
+			ResourceIdentifier: identifier,
+			UpdateStrategy:     &workapiv1.UpdateStrategy{Type: workapiv1.UpdateStrategyTypeReadOnly},
+			ExpectedOwner:      expectedOwner(workapiv1.ExpectedOwnerAdoptionPolicyNone),
+		}}
+		work.Spec.DeleteOption = &workapiv1.DeleteOption{
+			PropagationPolicy: workapiv1.DeletePropagationPolicyTypeSelectivelyOrphan,
+			SelectivelyOrphan: &workapiv1.SelectivelyOrphan{OrphaningRules: []workapiv1.OrphaningRule{workapiv1.OrphaningRule(identifier)}},
+		}
+		work, err = works().Create(ctx, work, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			g.Expect(manifestApplied(g, name).Status).To(Equal(metav1.ConditionTrue))
+			current, err := works().Get(ctx, workName, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			supported := meta.FindStatusCondition(current.Status.Conditions, workapiv1.WorkHostingResourceClaimSupported)
+			g.Expect(supported).NotTo(BeNil())
+			g.Expect(supported.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(supported.Reason).To(Equal(workapiv1.WorkHostingResourceClaimSupportedReason))
+			g.Expect(supported.ObservedGeneration).To(Equal(current.Generation))
+		}, eventuallyTimeout, eventuallyInterval).Should(Succeed())
+		Expect(works().Delete(ctx, workName, metav1.DeleteOptions{})).To(Succeed())
+		util.AssertWorkDeleted(clusterName, workName, util.AppliedManifestWorkName(hubHash, work), nil, hubWorkClient, spokeWorkClient, spokeKubeClient,
+			eventuallyTimeout, eventuallyInterval)
+
+		current, err := spokeKubeClient.RbacV1().ClusterRoles().Get(ctx, name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(current.ResourceVersion).To(Equal(live.ResourceVersion), "the support check must not write")
+	})
 })

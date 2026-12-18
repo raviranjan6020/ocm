@@ -262,3 +262,71 @@ func TestAppliedManifestWorkTracksExpectedOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestSetHostingResourceClaimSupported(t *testing.T) {
+	withOwner := []workapiv1.ManifestConfigOption{{
+		ResourceIdentifier: workapiv1.ResourceIdentifier{Resource: "secrets", Namespace: "ns1", Name: "n1"},
+		ExpectedOwner:      testExpectedOwner,
+	}}
+	supported := metav1.Condition{
+		Type: workapiv1.WorkHostingResourceClaimSupported, Status: metav1.ConditionTrue, ObservedGeneration: 1,
+		Reason: workapiv1.WorkHostingResourceClaimSupportedReason,
+	}
+	fromRule := metav1.Condition{
+		Type: workapiv1.WorkHostingResourceClaimSupported, Status: metav1.ConditionTrue, ObservedGeneration: 3,
+		Reason: "ConditionRulesAggregated",
+	}
+
+	cases := []struct {
+		name       string
+		gate       bool
+		configs    []workapiv1.ManifestConfigOption
+		existing   []metav1.Condition
+		expectNone bool
+		expect     metav1.Condition
+	}{
+		{
+			name: "reported for the current generation", gate: true, configs: withOwner,
+			expect: metav1.Condition{Status: metav1.ConditionTrue, ObservedGeneration: 3,
+				Reason: workapiv1.WorkHostingResourceClaimSupportedReason},
+		},
+		{
+			name: "an old generation is updated", gate: true, configs: withOwner,
+			existing: []metav1.Condition{supported},
+			expect: metav1.Condition{Status: metav1.ConditionTrue, ObservedGeneration: 3,
+				Reason: workapiv1.WorkHostingResourceClaimSupportedReason},
+		},
+		{name: "not reported when the gate is off", configs: withOwner, existing: []metav1.Condition{supported}, expectNone: true},
+		{name: "not reported without expectedOwner", gate: true, existing: []metav1.Condition{supported}, expectNone: true},
+		{
+			name: "a condition from conditionRules is left alone", gate: true, configs: withOwner,
+			existing: []metav1.Condition{fromRule},
+			expect:   metav1.Condition{Status: metav1.ConditionTrue, ObservedGeneration: 3, Reason: "ConditionRulesAggregated"},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			setExpectedOwnerGate(t, c.gate)
+			work := &workapiv1.ManifestWork{
+				ObjectMeta: metav1.ObjectMeta{Generation: 3},
+				Spec:       workapiv1.ManifestWorkSpec{ManifestConfigs: c.configs},
+				Status:     workapiv1.ManifestWorkStatus{Conditions: c.existing},
+			}
+
+			setHostingResourceClaimSupported(work)
+
+			cond := meta.FindStatusCondition(work.Status.Conditions, workapiv1.WorkHostingResourceClaimSupported)
+			if c.expectNone {
+				if cond != nil {
+					t.Fatalf("expected no condition, got %v", cond)
+				}
+				return
+			}
+			if cond == nil || cond.Status != c.expect.Status || cond.ObservedGeneration != c.expect.ObservedGeneration ||
+				cond.Reason != c.expect.Reason {
+				t.Fatalf("expected %v, got %v", c.expect, cond)
+			}
+		})
+	}
+}
